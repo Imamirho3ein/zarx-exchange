@@ -120,7 +120,11 @@ jobs:
           done
           curl -fsS http://127.0.0.1:3000/trade/BTC-USDT >/dev/null
           curl -fsS http://127.0.0.1:3000/api/v1/markets >/dev/null
-          curl -fsS http://127.0.0.1:8000/health >/dev/null
+          curl -fsS -X POST http://127.0.0.1:3000/ai-api/chat \
+            -H 'Content-Type: application/json' \
+            -d '{"message":"Analyze the current BTC market","symbol":"BTC-USDT"}' \
+            -o /tmp/zarx-chat.json
+          grep -q '"reply"' /tmp/zarx-chat.json
       - name: Show container logs on failure
         if: failure()
         run: docker compose logs --tail=200
