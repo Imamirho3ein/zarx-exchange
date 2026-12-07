@@ -2,7 +2,10 @@
 FROM rust:1.85-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-RUN cargo fetch --locked
+# Cargo needs at least one target to parse the manifest, even for `fetch`.
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
+    && cargo fetch --locked \
+    && rm -rf src
 COPY . .
 RUN cargo build --release --locked
 
