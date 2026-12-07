@@ -55,4 +55,5 @@ docker compose up --build
 - [امنیت](security.md)
 - [API](api.md)
 - [MCP](mcp.md)
+- [استقرار تولید](deployment.md)
 - [نقشه راه](roadmap.md)
