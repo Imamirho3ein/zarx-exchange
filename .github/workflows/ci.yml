@@ -96,3 +96,34 @@ jobs:
         run: docker compose config --quiet
       - name: Build all images
         run: docker compose build
+      - name: Start the Compose stack
+        run: docker compose up -d
+      - name: Wait for the gateway
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "gateway is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose ps
+          docker compose logs --tail=200
+          exit 1
+      - name: Smoke test web, gateway and AI
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/trade/BTC-USDT >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3000/trade/BTC-USDT >/dev/null
+          curl -fsS http://127.0.0.1:3000/api/v1/markets >/dev/null
+          curl -fsS http://127.0.0.1:8000/health >/dev/null
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
