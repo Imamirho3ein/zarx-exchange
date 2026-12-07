@@ -83,3 +83,16 @@ jobs:
       - run: pip install -r services/mcp-server/requirements.txt -r services/ai/requirements.txt
       - run: python -m compileall services/ai/zarx_ai services/mcp-server/zarx_mcp
       - run: pip check
+
+  containers:
+    name: Compose images
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-postgres-password
+      JWT_SECRET: ci-jwt-secret-at-least-32-characters-long
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose file
+        run: docker compose config --quiet
+      - name: Build all images
+        run: docker compose build
