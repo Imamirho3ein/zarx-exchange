@@ -1,0 +1,10 @@
+bin
+*.exe
+*.test
+*.out
+coverage.out
+.git
+.env
+.env.*
+Dockerfile
+.dockerignore

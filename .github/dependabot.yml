@@ -1,0 +1,35 @@
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /apps/web
+    schedule:
+      interval: weekly
+    groups:
+      web-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /services/api-gateway
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: cargo
+    directory: /services/matching-engine
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /services/ai
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /services/mcp-server
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

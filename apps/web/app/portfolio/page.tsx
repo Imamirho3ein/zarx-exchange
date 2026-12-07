@@ -1,0 +1,13 @@
+import type { Metadata } from "next";
+
+import { PortfolioView } from "@/components/portfolio-view";
+
+export const metadata: Metadata = {
+  title: "پورتفوی پیپر",
+};
+
+export const dynamic = "force-dynamic";
+
+export default function PortfolioPage() {
+  return <PortfolioView />;
+}
