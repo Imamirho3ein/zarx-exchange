@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -58,6 +59,17 @@ async def _fallback_reply(
     message: str,
     symbol: str,
 ) -> AssistantReply:
+    intent = _parse_order_intent(message)
+    if intent is not None:
+        side, quantity, price = intent
+        return await _order_preview_reply(
+            toolbox,
+            symbol,
+            side,
+            price,
+            quantity,
+        )
+
     tools_used: list[str] = ["get_market_snapshot"]
 
     try:
@@ -266,3 +278,277 @@ def _fmt(value: Any, digits: int = 2) -> str:
         return f"{number:,.{digits}f}"
     except (InvalidOperation, ValueError):
         return str(value)
+
+
+def _fmt_quantity(value: Any) -> str:
+    if value is None or value == "":
+        return "—"
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    text = f"{number:,.8f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+_DIGIT_TRANSLATION = {
+    ord(source): target
+    for source, target in zip(
+        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
+        "01234567890123456789",
+    )
+}
+_DIGIT_TRANSLATION[ord("٫")] = "."
+_DIGIT_TRANSLATION[ord("٬")] = ","
+
+_PRICE_BEFORE = re.compile(r"(?:قیمت|price|at|@)\s*[=:]?\s*$", re.IGNORECASE)
+_PRICE_AFTER_WORD = re.compile(r"(?:^|\s)(?:در|با|به)\s*[=:]?\s*$")
+_QUANTITY_BEFORE = re.compile(
+    r"(?:مقدار|حجم|تعداد|عدد|quantity|qty|size)\s*[=:]?\s*$",
+    re.IGNORECASE,
+)
+_BASE_ASSET_AFTER = re.compile(r"^\s*(?:btc|eth|sol|usdt)\b", re.IGNORECASE)
+_NUMBER = re.compile(r"(?<![\d.])\d[\d,]*(?:\.\d+)?(?![\d.])")
+
+_ORDER_WORD = re.compile(r"سفارش|اوردر|order", re.IGNORECASE)
+
+
+def _parse_order_intent(
+    message: str,
+) -> tuple[str, str | None, str | None] | None:
+    """Extract (side, quantity, price) from a natural-language order request.
+
+    Returns None when the message is not clearly about a specific order.
+    Missing numbers are left as None so the caller can fill them from live
+    market data and state the assumption explicitly.
+    """
+
+    text = message.translate(_DIGIT_TRANSLATION).lower()
+
+    side_positions: list[tuple[int, str]] = []
+    for word in ("خرید", "بخر"):
+        position = text.find(word)
+        if position >= 0:
+            side_positions.append((position, "buy"))
+    for word in ("فروش", "بفروش"):
+        position = text.find(word)
+        if position >= 0:
+            side_positions.append((position, "sell"))
+    buy_match = re.search(r"\bbuy\b", text)
+    if buy_match:
+        side_positions.append((buy_match.start(), "buy"))
+    sell_match = re.search(r"\bsell\b", text)
+    if sell_match:
+        side_positions.append((sell_match.start(), "sell"))
+
+    if not side_positions:
+        return None
+
+    side = min(side_positions)[1]
+
+    price: str | None = None
+    quantity: str | None = None
+
+    for match in _NUMBER.finditer(text):
+        raw = match.group(0).replace(",", "")
+        if not raw:
+            continue
+        before = text[max(0, match.start() - 36) : match.start()]
+        after = text[match.end() : match.end() + 16]
+
+        is_price = bool(_PRICE_BEFORE.search(before)) or bool(
+            _PRICE_AFTER_WORD.search(before)
+        )
+        is_quantity = bool(_QUANTITY_BEFORE.search(before)) or bool(
+            _BASE_ASSET_AFTER.search(after)
+        )
+
+        if is_price and price is None:
+            price = raw
+            continue
+        if is_quantity and quantity is None:
+            quantity = raw
+            continue
+
+        if quantity is None and price is None:
+            try:
+                numeric = Decimal(raw)
+            except InvalidOperation:
+                continue
+            if numeric >= Decimal("100"):
+                price = raw
+            else:
+                quantity = raw
+            continue
+
+        if price is None:
+            price = raw
+        elif quantity is None:
+            quantity = raw
+
+    if price is not None and quantity is not None:
+        return side, quantity, price
+
+    if not _ORDER_WORD.search(text):
+        return None
+
+    return side, quantity, price
+
+
+def _default_quantity(symbol: str) -> str:
+    base = symbol.replace("/", "-").split("-")[0].upper()
+    return {
+        "BTC": "0.01",
+        "ETH": "0.1",
+        "SOL": "1",
+    }.get(base, "1")
+
+
+_WARNING_MAP = {
+    "Order would cross the spread and execute immediately.": (
+        "این سفارش از اسپرد عبور می‌کند و بلافاصله اجرا می‌شود."
+    ),
+    "Order notional is below the exchange minimum of 1 USDT.": (
+        "ارزش سفارش کمتر از حداقل ۱ USDT صرافی است."
+    ),
+    "Limit price is more than 5% away from the mid price.": (
+        "قیمت حد بیش از ۵٪ با قیمت میانی بازار فاصله دارد."
+    ),
+}
+
+
+def _localize_warning(warning: str) -> str:
+    translated = _WARNING_MAP.get(warning)
+    if translated:
+        return translated
+    if warning.startswith("Order notional") and "exceeds the MCP risk limit" in warning:
+        return "ارزش سفارش از سقف ریسک ابزار MCP بیشتر است."
+    return warning
+
+
+async def _order_preview_reply(
+    toolbox: MCPToolbox,
+    symbol: str,
+    side: str,
+    price: str | None,
+    quantity: str | None,
+) -> AssistantReply:
+    tools_used: list[str] = []
+    assumptions: list[str] = []
+
+    if price is None or quantity is None:
+        try:
+            snapshot = await toolbox.call(
+                "get_market_snapshot",
+                {"symbol": symbol, "depth": 5},
+            )
+            tools_used.append("get_market_snapshot")
+        except Exception as exc:  # noqa: BLE001 - preview must degrade cleanly
+            logger.warning("market snapshot unavailable for preview: %s", exc)
+            return AssistantReply(
+                reply=(
+                    "برای پیش‌نمایش سفارش به داده بازار نیاز دارم و همین حالا "
+                    "در دسترس نیست. لطفاً قیمت و مقدار سفارش را صریح بنویسید "
+                    "یا اتصال API را بررسی کنید.\n\n"
+                    f"{DISCLAIMER_FA}"
+                ),
+                model="mcp-rule-engine",
+                tools_used=tools_used,
+            )
+
+        if price is None:
+            price = str(
+                snapshot.get("last_price")
+                or snapshot.get("best_ask")
+                or snapshot.get("best_bid")
+                or ""
+            ).strip()
+            if not price:
+                return AssistantReply(
+                    reply=(
+                        "قیمت مرجع بازار در دسترس نیست. لطفاً قیمت سفارش را "
+                        "صریح مشخص کنید.\n\n"
+                        f"{DISCLAIMER_FA}"
+                    ),
+                    model="mcp-rule-engine",
+                    tools_used=tools_used,
+                )
+            assumptions.append(
+                "قیمت سفارش مشخص نشده بود؛ آخرین قیمت بازار به‌عنوان مرجع "
+                "استفاده شد."
+            )
+
+        if quantity is None:
+            quantity = _default_quantity(symbol)
+            assumptions.append(
+                f"مقدار سفارش مشخص نشده بود؛ مقدار نمونه `{quantity}` در نظر "
+                "گرفته شد."
+            )
+
+    try:
+        preview = await toolbox.call(
+            "preview_limit_order",
+            {
+                "symbol": symbol,
+                "side": side,
+                "price": price,
+                "quantity": quantity,
+            },
+        )
+        tools_used.append("preview_limit_order")
+    except Exception as exc:  # noqa: BLE001 - read-only tool may be offline
+        logger.warning("order preview unavailable: %s", exc)
+        return AssistantReply(
+            reply=(
+                "ابزار پیش‌نمایش ریسک سفارش (MCP) همین حالا پاسخ نداد. "
+                "لطفاً دوباره تلاش کنید یا سفارش را با احتیاط در فرم ترمینال "
+                "بررسی کنید.\n\n"
+                f"{DISCLAIMER_FA}"
+            ),
+            model="mcp-rule-engine",
+            tools_used=tools_used,
+        )
+
+    side_fa = "خرید" if side == "buy" else "فروش"
+    symbol_name = str(preview.get("symbol", symbol))
+    notional = _fmt(preview.get("notional_usdt"))
+    within_limit = bool(preview.get("within_mcp_risk_limit"))
+    risk_line = (
+        "داخل سقف ریسک ابزار MCP است."
+        if within_limit
+        else "از سقف ریسک ابزار MCP بیشتر است."
+    )
+
+    warnings = preview.get("warnings") or []
+    if warnings:
+        warning_lines = "\n".join(
+            f"- {_localize_warning(str(warning))}" for warning in warnings
+        )
+    else:
+        warning_lines = "- هشدار خاصی از ابزار ریسک برنگشت."
+
+    assumption_block = ""
+    if assumptions:
+        assumption_block = "\n**فرض‌های پیش‌نمایش:**\n" + "\n".join(
+            f"- {item}" for item in assumptions
+        ) + "\n"
+
+    reply = f"""### پیش‌نمایش سفارش {side_fa} {symbol_name}
+
+- قیمت حد: **{_fmt(preview.get("price"))} USDT**
+- مقدار: `{_fmt_quantity(preview.get("quantity"))}`
+- ارزش اسمی: **{notional} USDT**
+- سقف ریسک MCP: {risk_line}
+
+**هشدارها:**
+{warning_lines}
+{assumption_block}
+> این فقط یک پیش‌نمایش read-only است؛ MCP اجازه اجرای سفارش ندارد. ثبت نهایی فقط از فرم ترمینال و با تأیید شما انجام می‌شود.
+
+> {DISCLAIMER_FA}"""
+
+    return AssistantReply(
+        reply=reply,
+        model="mcp-rule-engine",
+        tools_used=tools_used,
+    )
